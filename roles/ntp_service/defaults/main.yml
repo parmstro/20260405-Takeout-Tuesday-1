@@ -1,0 +1,75 @@
+---
+# defaults file for ntp_service
+
+# ===== Lifecycle Management =====
+# Valid states: configure, deploy, validate, remove
+ntp_lifecycle_state: deploy
+
+# ===== Service Configuration =====
+ntp_service_name: chronyd
+ntp_package_name: chrony
+ntp_config_file: /etc/chrony.conf
+ntp_config_backup_dir: /var/backups/chrony
+
+# ===== NTP Servers =====
+# Default RHEL NTP pool servers
+ntp_servers:
+  - server: 0.rhel.pool.ntp.org
+    options: iburst
+  - server: 1.rhel.pool.ntp.org
+    options: iburst
+  - server: 2.rhel.pool.ntp.org
+    options: iburst
+  - server: 3.rhel.pool.ntp.org
+    options: iburst
+
+# ===== NTP Server Configuration (if acting as NTP server) =====
+# Networks allowed to query this NTP server
+ntp_allow_networks:
+  - 127.0.0.1/32
+
+# Deny all by default
+ntp_deny_all: true
+
+# ===== Chrony Configuration =====
+ntp_driftfile: /var/lib/chrony/drift
+ntp_logdir: /var/log/chrony
+ntp_log_measurements: false
+ntp_log_statistics: false
+ntp_log_tracking: false
+
+# Maximum clock error before panic
+ntp_max_update_skew: 100
+
+# Step clock if offset > threshold (seconds)
+ntp_makestep_threshold: 1.0
+ntp_makestep_limit: 3
+
+# RTC sync
+ntp_rtcsync: true
+
+# ===== Service State =====
+ntp_service_enabled: true
+ntp_service_state: started
+
+# ===== Firewall Management =====
+ntp_manage_firewall: true
+ntp_firewall_zone: public
+ntp_firewall_service: ntp
+
+# ===== Backup Configuration =====
+ntp_backup_config: true
+ntp_backup_retention_days: 30
+
+# ===== Validation Configuration =====
+ntp_validate_sync_threshold: 1000  # milliseconds
+ntp_validate_sources_min: 1
+ntp_validate_retry_count: 3
+ntp_validate_retry_delay: 10
+ntp_validate_report_path: /var/log/ntp-validation-report.txt
+
+# ===== Remove Configuration =====
+ntp_remove_config_files: false  # Keep config on remove
+ntp_remove_package: true
+
+# vim: set ft=yaml.ansible ts=2 sw=2 et:

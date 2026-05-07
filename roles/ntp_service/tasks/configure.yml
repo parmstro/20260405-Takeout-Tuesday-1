@@ -1,0 +1,104 @@
+---
+# Configure phase for NTP service
+# Prepares configuration without deploying packages or services
+
+- name: Configure Phase - Create backup directory
+  ansible.builtin.file:
+    path: "{{ ntp_config_backup_dir }}"
+    state: directory
+    mode: '0755'
+    owner: root
+    group: root
+  when: ntp_backup_config | bool
+  tags: ntp-backup
+
+- name: Configure Phase - Backup existing configuration
+  block:
+    - name: Check if existing configuration exists
+      ansible.builtin.stat:
+        path: "{{ ntp_config_file }}"
+      register: _ntp_existing_config
+
+    - name: Create timestamped backup of existing config
+      ansible.builtin.copy:
+        src: "{{ ntp_config_file }}"
+        dest: "{{ ntp_config_backup_dir }}/chrony.conf.{{ ansible_date_time.epoch }}"
+        mode: '0644'
+        owner: root
+        group: root
+        remote_src: true
+      when:
+        - _ntp_existing_config.stat.exists
+        - ntp_backup_config | bool
+      tags: ntp-backup
+
+    - name: Clean old backup files
+      ansible.builtin.find:
+        paths: "{{ ntp_config_backup_dir }}"
+        patterns: "chrony.conf.*"
+        age: "{{ ntp_backup_retention_days }}d"
+      register: _ntp_old_backups
+      when: ntp_backup_config | bool
+      tags: ntp-backup
+
+    - name: Remove old backup files
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: absent
+      loop: "{{ _ntp_old_backups.files | default([]) }}"
+      when:
+        - ntp_backup_config | bool
+        - _ntp_old_backups.matched > 0
+      tags: ntp-backup
+
+- name: Configure Phase - Ensure log directory exists
+  ansible.builtin.file:
+    path: "{{ ntp_logdir }}"
+    state: directory
+    mode: '0755'
+    owner: chrony
+    group: chrony
+  tags: ntp-configure
+
+- name: Configure Phase - Ensure drift directory exists
+  ansible.builtin.file:
+    path: "{{ ntp_driftfile | dirname }}"
+    state: directory
+    mode: '0755'
+    owner: chrony
+    group: chrony
+  tags: ntp-configure
+
+- name: Configure Phase - Generate chrony configuration
+  ansible.builtin.template:
+    src: chrony.conf.j2
+    dest: "{{ ntp_config_file }}"
+    owner: root
+    group: root
+    mode: '0644'
+    backup: false
+    validate: "{{ _ntp_chronyd_binary }} -p -f %s"
+  register: _ntp_config_generated
+  notify:
+    - restart ntp
+  tags: ntp-configure
+
+- name: Configure Phase - Display configuration status
+  ansible.builtin.debug:
+    msg: |
+      Configuration Status: {{ 'CHANGED' if _ntp_config_generated is changed else 'UNCHANGED' }}
+      Config file: {{ ntp_config_file }}
+      Backup created: {{ 'Yes' if (_ntp_existing_config.stat.exists and ntp_backup_config) else 'No' }}
+  tags: ntp-configure
+
+- name: Configure Phase - Set configuration fact
+  ansible.builtin.set_fact:
+    ntp_config_status:
+      phase: configure
+      status: completed
+      changed: "{{ _ntp_config_generated is changed }}"
+      config_file: "{{ ntp_config_file }}"
+      timestamp: "{{ ansible_date_time.iso8601 }}"
+  tags: ntp-configure
+
+# vim: set ft=yaml.ansible ts=2 sw=2 et:

@@ -1,0 +1,21 @@
+---
+# Simple NTP Deployment Playbook
+# Purpose: Deploy NTP service with minimal configuration
+# Usage: ansible-playbook ntp-simple-deploy.yml
+
+- name: Simple NTP Service Deployment
+  hosts: ntp_clients
+  become: true
+  gather_facts: true
+
+  roles:
+    - role: ntp_service
+      vars:
+        ntp_lifecycle_state: deploy
+        ntp_servers:
+          - server: 0.rhel.pool.ntp.org
+            options: iburst
+          - server: 1.rhel.pool.ntp.org
+            options: iburst
+
+# vim: set ft=yaml.ansible ts=2 sw=2 et:

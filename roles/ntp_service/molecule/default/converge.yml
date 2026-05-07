@@ -1,0 +1,32 @@
+---
+# Molecule converge playbook - tests deployment
+
+- name: Converge - Test NTP Service Lifecycle
+  hosts: all
+  become: true
+  gather_facts: true
+
+  tasks:
+    - name: "Test Phase 1: Configure"
+      ansible.builtin.include_role:
+        name: ntp_service
+      vars:
+        ntp_lifecycle_state: configure
+
+    - name: "Test Phase 2: Deploy"
+      ansible.builtin.include_role:
+        name: ntp_service
+      vars:
+        ntp_lifecycle_state: deploy
+
+    - name: Wait for chronyd to stabilize
+      ansible.builtin.pause:
+        seconds: 10
+
+    - name: "Test Phase 3: Validate"
+      ansible.builtin.include_role:
+        name: ntp_service
+      vars:
+        ntp_lifecycle_state: validate
+
+# vim: set ft=yaml.ansible ts=2 sw=2 et:

@@ -1,0 +1,222 @@
+---
+# Remove phase for NTP service
+# Clean removal of NTP service with optional configuration retention
+
+- name: Remove Phase - Display removal warning
+  ansible.builtin.debug:
+    msg: |
+      ===============================================
+      WARNING: NTP SERVICE REMOVAL
+      ===============================================
+      Host: {{ inventory_hostname }}
+      Service: {{ ntp_service_name }}
+      Package: {{ ntp_package_name }}
+      Config removal: {{ 'YES' if ntp_remove_config_files else 'NO (retained)' }}
+      Package removal: {{ 'YES' if ntp_remove_package else 'NO' }}
+      ===============================================
+  tags: ntp-remove
+
+- name: Remove Phase - Backup configuration before removal
+  block:
+    - name: Create removal backup directory
+      ansible.builtin.file:
+        path: "{{ ntp_config_backup_dir }}/removal-{{ ansible_date_time.epoch }}"
+        state: directory
+        mode: '0755'
+        owner: root
+        group: root
+
+    - name: Backup configuration file
+      ansible.builtin.copy:
+        src: "{{ ntp_config_file }}"
+        dest: "{{ ntp_config_backup_dir }}/removal-{{ ansible_date_time.epoch }}/chrony.conf"
+        mode: '0644'
+        owner: root
+        group: root
+        remote_src: true
+      when: _ntp_config_exists.stat.exists
+
+    - name: Backup drift file
+      ansible.builtin.copy:
+        src: "{{ ntp_driftfile }}"
+        dest: "{{ ntp_config_backup_dir }}/removal-{{ ansible_date_time.epoch }}/drift"
+        mode: '0644'
+        owner: root
+        group: root
+        remote_src: true
+      when: _ntp_drift_exists.stat.exists
+
+    - name: Backup log directory
+      ansible.builtin.shell: |
+        tar -czf {{ ntp_config_backup_dir }}/removal-{{ ansible_date_time.epoch }}/chrony-logs.tar.gz \
+        -C {{ ntp_logdir }} .
+      args:
+        creates: "{{ ntp_config_backup_dir }}/removal-{{ ansible_date_time.epoch }}/chrony-logs.tar.gz"
+      when: _ntp_logdir_exists.stat.exists
+  vars:
+    _ntp_config_exists: "{{ lookup('ansible.builtin.stat', ntp_config_file) }}"
+    _ntp_drift_exists: "{{ lookup('ansible.builtin.stat', ntp_driftfile) }}"
+    _ntp_logdir_exists: "{{ lookup('ansible.builtin.stat', ntp_logdir) }}"
+  when: ntp_backup_config | bool
+  tags:
+    - ntp-remove
+    - ntp-backup
+
+- name: Remove Phase - Stop and disable chronyd service
+  ansible.builtin.systemd:
+    name: "{{ ntp_service_name }}"
+    state: stopped
+    enabled: false
+    daemon_reload: true
+  register: _ntp_service_stopped
+  failed_when: false
+  tags: ntp-remove
+
+- name: Remove Phase - Remove firewall rules
+  block:
+    - name: Check if firewalld is running
+      ansible.builtin.systemd:
+        name: firewalld
+      register: _ntp_firewalld_status
+      failed_when: false
+
+    - name: Remove NTP service from firewalld
+      ansible.posix.firewalld:
+        service: "{{ ntp_firewall_service }}"
+        zone: "{{ ntp_firewall_zone }}"
+        permanent: true
+        immediate: true
+        state: disabled
+      when: _ntp_firewalld_status.status.ActiveState == "active"
+      failed_when: false
+      notify: reload firewall
+  when: ntp_manage_firewall | bool
+  tags:
+    - ntp-remove
+    - ntp-firewall
+
+- name: Remove Phase - Remove configuration files
+  block:
+    - name: Remove chrony configuration file
+      ansible.builtin.file:
+        path: "{{ ntp_config_file }}"
+        state: absent
+
+    - name: Remove chrony drift file
+      ansible.builtin.file:
+        path: "{{ ntp_driftfile }}"
+        state: absent
+
+    - name: Remove chrony log directory
+      ansible.builtin.file:
+        path: "{{ ntp_logdir }}"
+        state: absent
+
+    - name: Remove chrony lib directory
+      ansible.builtin.file:
+        path: /var/lib/chrony
+        state: absent
+  when: ntp_remove_config_files | bool
+  tags: ntp-remove
+
+- name: Remove Phase - Remove chrony package
+  ansible.builtin.dnf:
+    name: "{{ ntp_package_name }}"
+    state: absent
+    autoremove: true
+  register: _ntp_package_removed
+  when: ntp_remove_package | bool
+  tags: ntp-remove
+
+- name: Remove Phase - Remove chrony user
+  ansible.builtin.user:
+    name: chrony
+    state: absent
+    remove: true
+  when: ntp_remove_package | bool
+  failed_when: false
+  tags: ntp-remove
+
+- name: Remove Phase - Clean up empty directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/chrony.d
+    - /var/lib/chrony
+    - /var/log/chrony
+    - /run/chrony
+  when: ntp_remove_config_files | bool
+  failed_when: false
+  tags: ntp-remove
+
+- name: Remove Phase - Generate removal report
+  ansible.builtin.copy:
+    content: |
+      NTP Service Removal Report
+      ================================================================
+      Host: {{ inventory_hostname }}
+      Timestamp: {{ ansible_date_time.iso8601 }}
+
+      REMOVAL ACTIONS
+      ---------------
+      Service Stopped: {{ 'YES' if _ntp_service_stopped is success else 'NO' }}
+      Service Disabled: {{ 'YES' if _ntp_service_stopped is success else 'NO' }}
+      Firewall Rules Removed: {{ 'YES' if ntp_manage_firewall else 'N/A' }}
+      Configuration Removed: {{ 'YES' if ntp_remove_config_files else 'NO (retained)' }}
+      Package Removed: {{ 'YES' if ntp_remove_package else 'NO (retained)' }}
+
+      BACKUP INFORMATION
+      ------------------
+      Backup Created: {{ 'YES' if ntp_backup_config else 'NO' }}
+      Backup Location: {{ ntp_config_backup_dir }}/removal-{{ ansible_date_time.epoch }}
+
+      RETAINED ITEMS
+      --------------
+      {% if not ntp_remove_config_files %}
+      - Configuration file: {{ ntp_config_file }}
+      - Drift file: {{ ntp_driftfile }}
+      - Log directory: {{ ntp_logdir }}
+      {% endif %}
+      {% if not ntp_remove_package %}
+      - Package: {{ ntp_package_name }}
+      {% endif %}
+
+      REMOVAL STATUS
+      --------------
+      Status: COMPLETED
+      ================================================================
+    dest: /var/log/ntp-removal-report-{{ ansible_date_time.epoch }}.txt
+    mode: '0644'
+    owner: root
+    group: root
+  tags: ntp-remove
+
+- name: Remove Phase - Display removal summary
+  ansible.builtin.debug:
+    msg: |
+      ===============================================
+      NTP Service Removal Summary
+      ===============================================
+      Service Stopped: {{ 'YES' if _ntp_service_stopped is success else 'NO' }}
+      Package Removed: {{ 'YES' if (ntp_remove_package and _ntp_package_removed is changed) else 'NO' }}
+      Config Removed: {{ 'YES' if ntp_remove_config_files else 'NO (retained)' }}
+      Backup Location: {{ ntp_config_backup_dir }}/removal-{{ ansible_date_time.epoch }}
+
+      Removal Status: COMPLETED
+      ===============================================
+  tags: ntp-remove
+
+- name: Remove Phase - Set removal fact
+  ansible.builtin.set_fact:
+    ntp_removal_status:
+      phase: remove
+      status: completed
+      service_stopped: "{{ _ntp_service_stopped is success }}"
+      package_removed: "{{ ntp_remove_package and _ntp_package_removed is changed }}"
+      config_removed: "{{ ntp_remove_config_files }}"
+      backup_location: "{{ ntp_config_backup_dir }}/removal-{{ ansible_date_time.epoch }}"
+      timestamp: "{{ ansible_date_time.iso8601 }}"
+  tags: ntp-remove
+
+# vim: set ft=yaml.ansible ts=2 sw=2 et:

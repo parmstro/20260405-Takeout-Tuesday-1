@@ -1,0 +1,81 @@
+---
+# tasks file for ntp_service
+# Enterprise Lifecycle Management for NTP Service
+
+- name: Validate lifecycle state parameter
+  ansible.builtin.assert:
+    that:
+      - ntp_lifecycle_state is defined
+      - ntp_lifecycle_state in _ntp_lifecycle_states
+    fail_msg: |
+      Invalid lifecycle state: {{ ntp_lifecycle_state | default('undefined') }}
+      Valid states: {{ _ntp_lifecycle_states | join(', ') }}
+    success_msg: "Lifecycle state validated: {{ ntp_lifecycle_state }}"
+  tags: always
+
+- name: Validate operating system compatibility
+  ansible.builtin.assert:
+    that:
+      - ansible_os_family in _ntp_supported_os_families
+      - ansible_distribution_major_version is version(_ntp_min_rhel_version, '>=')
+    fail_msg: |
+      Unsupported OS: {{ ansible_distribution }} {{ ansible_distribution_version }}
+      Supported: RHEL {{ _ntp_min_rhel_version }}+
+    success_msg: "OS compatibility validated: {{ ansible_distribution }} {{ ansible_distribution_version }}"
+  tags: always
+
+- name: Display lifecycle phase
+  ansible.builtin.debug:
+    msg: |
+      ===============================================
+      NTP Service Lifecycle: {{ ntp_lifecycle_state | upper }}
+      ===============================================
+      Host: {{ inventory_hostname }}
+      State: {{ ntp_lifecycle_state }}
+      Service: {{ ntp_service_name }}
+      Config: {{ ntp_config_file }}
+      ===============================================
+  tags: always
+
+# ===== CONFIGURE PHASE =====
+- name: Execute configure phase
+  ansible.builtin.include_tasks: configure.yml
+  when: ntp_lifecycle_state in ['configure', 'deploy']
+  tags:
+    - ntp-configure
+    - ntp-deploy
+
+# ===== DEPLOY PHASE =====
+- name: Execute deploy phase
+  ansible.builtin.include_tasks: deploy.yml
+  when: ntp_lifecycle_state == 'deploy'
+  tags: ntp-deploy
+
+# ===== VALIDATE PHASE =====
+- name: Execute validate phase
+  ansible.builtin.include_tasks: validate.yml
+  when: ntp_lifecycle_state in ['validate', 'deploy']
+  tags:
+    - ntp-validate
+    - ntp-deploy
+
+# ===== REMOVE PHASE =====
+- name: Execute remove phase
+  ansible.builtin.include_tasks: remove.yml
+  when: ntp_lifecycle_state == 'remove'
+  tags: ntp-remove
+
+# ===== FINAL STATUS =====
+- name: Display lifecycle completion status
+  ansible.builtin.debug:
+    msg: |
+      ===============================================
+      NTP Service Lifecycle: COMPLETED
+      ===============================================
+      Phase: {{ ntp_lifecycle_state | upper }}
+      Status: SUCCESS
+      Timestamp: {{ ansible_date_time.iso8601 }}
+      ===============================================
+  tags: always
+
+# vim: set ft=yaml.ansible ts=2 sw=2 et:

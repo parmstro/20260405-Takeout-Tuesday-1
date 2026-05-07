@@ -1,0 +1,251 @@
+---
+# Critical Security Patching Playbook
+# Purpose: Address CRITICAL and HIGH severity CVEs across RHEL inventory
+# Covers: Tier 1 & 2 systems from security analysis
+# Requirements: ansible-core >= 2.14, RHEL 8.6+ or RHEL 9.0+
+# Tags: critical, security, cve, tier1, tier2
+
+- name: Critical Security Patching - Tier 1 & 2
+  hosts: critical_patch_targets
+  become: true
+  gather_facts: true
+
+  vars:
+    # Backup before patching
+    backup_enabled: true
+    # Force reboot if required by updates
+    auto_reboot: false
+    # Advisory to apply for Cockpit CVE
+    cockpit_advisory: "RHSA-2026:7384"
+    # Post-patch validation
+    validate_services: true
+    # Insights client refresh
+    refresh_insights: true
+
+  pre_tasks:
+    - name: Verify system is RHEL
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution == "RedHat"
+          - ansible_distribution_major_version in ['8', '9', '10']
+        fail_msg: "This playbook only supports RHEL 8, 9, or 10"
+        success_msg: "System validation passed: {{ ansible_distribution }} {{ ansible_distribution_version }}"
+      tags: always
+
+    - name: Check available disk space
+      ansible.builtin.assert:
+        that:
+          - item.size_available > 2147483648  # 2GB minimum
+        fail_msg: "Insufficient disk space on {{ item.mount }}"
+      loop: "{{ ansible_mounts }}"
+      when: item.mount in ['/var', '/tmp', '/']
+      tags: always
+
+    - name: Create patch backup directory
+      ansible.builtin.file:
+        path: /var/backups/pre-patch-{{ ansible_date_time.date }}
+        state: directory
+        mode: '0755'
+      when: backup_enabled | bool
+      tags: backup
+
+    - name: Backup current package list
+      ansible.builtin.shell: |
+        rpm -qa --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\n' | sort > /var/backups/pre-patch-{{ ansible_date_time.date }}/packages.txt
+      args:
+        creates: /var/backups/pre-patch-{{ ansible_date_time.date }}/packages.txt
+      when: backup_enabled | bool
+      changed_when: false
+      tags: backup
+
+    - name: Backup current kernel version
+      ansible.builtin.copy:
+        content: "{{ ansible_kernel }}"
+        dest: /var/backups/pre-patch-{{ ansible_date_time.date }}/kernel.txt
+        mode: '0644'
+      when: backup_enabled | bool
+      tags: backup
+
+  tasks:
+    # ===== CRITICAL CVE PATCHING =====
+
+    - name: Apply Cockpit security advisory (CVE-2026-4631 - CVSS 9.8)
+      ansible.builtin.dnf:
+        name: cockpit
+        state: latest
+        update_only: true
+        enablerepo: rhel-*-rpms
+      register: cockpit_update
+      when:
+        - "'cockpit' in ansible_facts.packages"
+        - inventory_hostname in groups['cockpit_cve_affected'] | default([])
+      tags:
+        - critical
+        - cve-2026-4631
+        - cockpit
+
+    - name: Restart cockpit.socket if updated
+      ansible.builtin.systemd:
+        name: cockpit.socket
+        state: restarted
+      when:
+        - cockpit_update is changed
+        - ansible_facts.services['cockpit.socket'] is defined
+      tags:
+        - critical
+        - cve-2026-4631
+        - cockpit
+
+    - name: Apply OpenSSL security updates (CVE-2025-15467 - CVSS 9.8)
+      ansible.builtin.dnf:
+        name: openssl*
+        state: latest
+        update_only: true
+        security: true
+      register: openssl_update
+      tags:
+        - critical
+        - cve-2025-15467
+        - openssl
+
+    - name: Apply gRPC-Go security updates (CVE-2026-33186 - CVSS 9.1)
+      ansible.builtin.dnf:
+        name:
+          - grpc*
+          - golang*
+        state: latest
+        update_only: true
+        security: true
+      register: grpc_update
+      when: inventory_hostname in groups['grpc_affected'] | default([])
+      tags:
+        - critical
+        - cve-2026-33186
+        - grpc
+
+    - name: Apply SSSD security updates (CVE-2025-11561 - CVSS 8.8)
+      ansible.builtin.dnf:
+        name: sssd*
+        state: latest
+        update_only: true
+        security: true
+      register: sssd_update
+      when: inventory_hostname in groups['sssd_affected'] | default([])
+      tags:
+        - critical
+        - cve-2025-11561
+        - sssd
+
+    - name: Restart sssd service if updated
+      ansible.builtin.systemd:
+        name: sssd
+        state: restarted
+      when:
+        - sssd_update is changed
+        - ansible_facts.services['sssd.service'] is defined
+      tags:
+        - critical
+        - cve-2025-11561
+        - sssd
+
+    # ===== FULL SYSTEM UPDATES (High CVE Count Systems) =====
+
+    - name: Full security update for high-CVE systems
+      ansible.builtin.dnf:
+        name: "*"
+        state: latest
+        security: true
+        update_cache: true
+      register: full_security_update
+      when: inventory_hostname in groups['high_cve_count'] | default([])
+      tags:
+        - tier1
+        - full-update
+        - security
+
+    - name: Check if reboot is required
+      ansible.builtin.command: needs-restarting -r
+      register: reboot_required
+      failed_when: false
+      changed_when: reboot_required.rc == 1
+      tags:
+        - always
+        - reboot-check
+
+    - name: Set reboot required fact
+      ansible.builtin.set_fact:
+        system_needs_reboot: "{{ reboot_required.rc == 1 }}"
+      tags: always
+
+  post_tasks:
+    - name: Refresh Red Hat Insights data
+      ansible.builtin.command: insights-client
+      register: insights_refresh
+      changed_when: "'Successfully uploaded' in insights_refresh.stdout"
+      failed_when: false
+      when: refresh_insights | bool
+      tags:
+        - insights
+        - reporting
+
+    - name: Validate critical services are running
+      ansible.builtin.service_facts:
+      tags: validate
+
+    - name: Check service status for patched components
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: started
+        enabled: true
+      loop:
+        - cockpit.socket
+        - sssd
+      when:
+        - validate_services | bool
+        - item in ansible_facts.services
+        - ansible_facts.services[item + '.service'] is defined or ansible_facts.services[item] is defined
+      tags: validate
+
+    - name: Generate patch summary report
+      ansible.builtin.copy:
+        content: |
+          Patching Summary for {{ inventory_hostname }}
+          =============================================
+          Date: {{ ansible_date_time.iso8601 }}
+          System: {{ ansible_distribution }} {{ ansible_distribution_version }}
+          Kernel: {{ ansible_kernel }}
+
+          Updates Applied:
+          - Cockpit: {{ 'Updated' if cockpit_update is changed else 'No change' }}
+          - OpenSSL: {{ 'Updated' if openssl_update is changed else 'No change' }}
+          - gRPC-Go: {{ 'Updated' if grpc_update is changed else 'No change' }}
+          - SSSD: {{ 'Updated' if sssd_update is changed else 'No change' }}
+          - Full Security Update: {{ 'Applied' if full_security_update is changed else 'No change' }}
+
+          Reboot Required: {{ system_needs_reboot | default(false) }}
+
+          Next Steps:
+          {% if system_needs_reboot %}
+          - Schedule reboot using 02-post-patch-reboot.yml playbook
+          {% else %}
+          - No reboot required at this time
+          {% endif %}
+        dest: /var/log/patch-summary-{{ ansible_date_time.date }}.txt
+        mode: '0644'
+      tags: reporting
+
+    - name: Display reboot notification
+      ansible.builtin.debug:
+        msg: |
+          ===============================================
+          ATTENTION: {{ inventory_hostname }}
+          ===============================================
+          Reboot Required: {{ system_needs_reboot | default(false) }}
+
+          {% if system_needs_reboot %}
+          This system requires a reboot to complete updates.
+          Schedule reboot during approved maintenance window.
+          {% endif %}
+      tags: always
+
+# vim: set ft=yaml.ansible ts=2 sw=2 et:

@@ -1,0 +1,30 @@
+---
+# handlers file for ntp_service
+
+- name: Restart chronyd
+  ansible.builtin.systemd:
+    name: "{{ ntp_service_name }}"
+    state: restarted
+    daemon_reload: true
+  listen: restart ntp
+
+- name: Reload chronyd
+  ansible.builtin.systemd:
+    name: "{{ ntp_service_name }}"
+    state: reloaded
+  listen: reload ntp
+
+- name: Enable chronyd
+  ansible.builtin.systemd:
+    name: "{{ ntp_service_name }}"
+    enabled: true
+  listen: enable ntp
+
+- name: Reload firewalld
+  ansible.builtin.systemd:
+    name: firewalld
+    state: reloaded
+  when: ntp_manage_firewall | bool
+  listen: reload firewall
+
+# vim: set ft=yaml.ansible ts=2 sw=2 et:

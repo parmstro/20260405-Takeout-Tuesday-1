@@ -1,0 +1,129 @@
+---
+# Complete NTP Service Lifecycle Demonstration
+# Purpose: Demonstrate all four lifecycle phases
+# Usage: ansible-playbook ntp-complete-lifecycle.yml
+
+- name: "Phase 1: Configure NTP Service"
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Display phase 1 info
+      ansible.builtin.debug:
+        msg: |
+          ===============================================
+          PHASE 1: CONFIGURE
+          Preparing configuration files without deploying
+          ===============================================
+
+- name: Execute Configure Phase
+  hosts: ntp_clients
+  become: true
+  gather_facts: true
+  serial: 2  # Process 2 hosts at a time
+
+  roles:
+    - role: ntp_service
+      vars:
+        ntp_lifecycle_state: configure
+
+- name: "Phase 2: Deploy NTP Service"
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Display phase 2 info
+      ansible.builtin.debug:
+        msg: |
+          ===============================================
+          PHASE 2: DEPLOY
+          Installing packages and starting service
+          ===============================================
+
+    - name: Wait for user confirmation
+      ansible.builtin.pause:
+        prompt: "Press Enter to continue with deployment phase"
+      when: not (auto_proceed | default(false) | bool)
+
+- name: Execute Deploy Phase
+  hosts: ntp_clients
+  become: true
+  gather_facts: true
+  serial: 2
+
+  roles:
+    - role: ntp_service
+      vars:
+        ntp_lifecycle_state: deploy
+
+- name: "Phase 3: Validate NTP Service"
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Display phase 3 info
+      ansible.builtin.debug:
+        msg: |
+          ===============================================
+          PHASE 3: VALIDATE
+          Checking synchronization and health
+          ===============================================
+
+    - name: Wait before validation
+      ansible.builtin.pause:
+        seconds: 30
+        prompt: "Waiting 30 seconds for NTP to synchronize..."
+
+- name: Execute Validate Phase
+  hosts: ntp_clients
+  become: true
+  gather_facts: true
+
+  roles:
+    - role: ntp_service
+      vars:
+        ntp_lifecycle_state: validate
+
+  post_tasks:
+    - name: Display validation results
+      ansible.builtin.debug:
+        msg: |
+          Host: {{ inventory_hostname }}
+          Synchronized: {{ ntp_validation_result.synchronized }}
+          Stratum: {{ ntp_validation_result.stratum }}
+          Sources: {{ ntp_validation_result.sources_count }}
+          Offset: {{ ntp_validation_result.time_offset_ms }}ms
+
+- name: "Phase 4: Generate Summary Report"
+  hosts: localhost
+  gather_facts: true
+  tasks:
+    - name: Compile results
+      ansible.builtin.set_fact:
+        _all_results: "{{ groups['ntp_clients'] | map('extract', hostvars, 'ntp_validation_result') | list }}"
+
+    - name: Display summary
+      ansible.builtin.debug:
+        msg: |
+          ===============================================
+          NTP LIFECYCLE COMPLETION SUMMARY
+          ===============================================
+          Total Hosts: {{ groups['ntp_clients'] | length }}
+          Synchronized: {{ _all_results | selectattr('synchronized', 'equalto', true) | list | length }}
+          Failed: {{ _all_results | selectattr('synchronized', 'equalto', false) | list | length }}
+
+          Status: {{ 'SUCCESS' if (_all_results | selectattr('synchronized', 'equalto', true) | list | length == groups['ntp_clients'] | length) else 'PARTIAL' }}
+          ===============================================
+
+# Optional: Remove phase (commented out for safety)
+# - name: "Phase 5: Remove NTP Service (OPTIONAL - DESTRUCTIVE)"
+#   hosts: ntp_clients
+#   become: true
+#   gather_facts: true
+#   serial: 1
+#
+#   roles:
+#     - role: ntp_service
+#       vars:
+#         ntp_lifecycle_state: remove
+#         ntp_remove_package: false  # Keep package, just stop service
+#         ntp_remove_config_files: false  # Keep config files
+
+# vim: set ft=yaml.ansible ts=2 sw=2 et:

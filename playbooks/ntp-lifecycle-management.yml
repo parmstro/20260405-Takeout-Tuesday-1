@@ -1,0 +1,209 @@
+---
+# NTP Service Lifecycle Management Playbook
+# Purpose: Manage NTP service lifecycle with controlled rollout
+# Safety: Limited to 2 nodes by default unless overridden
+# Usage:
+#   Deploy to 2 nodes:  ansible-playbook ntp-lifecycle-management.yml
+#   Deploy to 5 nodes:  ansible-playbook ntp-lifecycle-management.yml -e "max_nodes=5"
+#   Deploy to all:      ansible-playbook ntp-lifecycle-management.yml -e "max_nodes=all"
+#   Specific phase:     ansible-playbook ntp-lifecycle-management.yml -e "ntp_phase=validate"
+
+- name: NTP Service Lifecycle Management
+  hosts: "{{ target_hosts | default('ntp_clients') }}"
+  become: true
+  gather_facts: true
+
+  vars:
+    # Default maximum nodes to process (safety limit)
+    max_nodes: 2
+
+    # Lifecycle phase to execute
+    ntp_phase: "{{ lifecycle_phase | default('deploy') }}"
+
+    # Batch processing
+    process_serially: "{{ serial_execution | default(true) }}"
+
+  pre_tasks:
+    - name: Validate lifecycle phase
+      ansible.builtin.assert:
+        that:
+          - ntp_phase in ['configure', 'deploy', 'validate', 'remove']
+        fail_msg: "Invalid lifecycle phase: {{ ntp_phase }}. Valid: configure, deploy, validate, remove"
+        success_msg: "Lifecycle phase: {{ ntp_phase }}"
+      run_once: true
+      delegate_to: localhost
+
+    - name: Display execution plan
+      ansible.builtin.debug:
+        msg: |
+          ===============================================
+          NTP LIFECYCLE EXECUTION PLAN
+          ===============================================
+          Phase: {{ ntp_phase | upper }}
+          Target Group: {{ target_hosts | default('ntp_clients') }}
+          Total Hosts: {{ ansible_play_hosts | length }}
+          Processing Limit: {{ max_nodes if max_nodes != 'all' else 'UNLIMITED' }}
+          Serial Execution: {{ process_serially }}
+          ===============================================
+      run_once: true
+      delegate_to: localhost
+
+    - name: Enforce node limit safety check
+      ansible.builtin.assert:
+        that:
+          - max_nodes == 'all' or (ansible_play_hosts | length <= (max_nodes | int))
+        fail_msg: |
+          SAFETY LIMIT EXCEEDED
+          ===============================================
+          Attempted to run on {{ ansible_play_hosts | length }} hosts
+          Current limit: {{ max_nodes }}
+
+          To proceed, explicitly set max_nodes:
+          -e "max_nodes={{ ansible_play_hosts | length }}"  (exact count)
+          -e "max_nodes=all"  (no limit - USE WITH CAUTION)
+          ===============================================
+        success_msg: "Node count within safe limits: {{ ansible_play_hosts | length }} <= {{ max_nodes }}"
+      run_once: true
+      delegate_to: localhost
+      when: max_nodes != 'all'
+
+    - name: Confirm destructive operation
+      ansible.builtin.pause:
+        prompt: |
+          ===============================================
+          WARNING: DESTRUCTIVE OPERATION
+          ===============================================
+          You are about to REMOVE NTP service from:
+          {{ ansible_play_hosts | join(', ') }}
+
+          This will:
+          - Stop chronyd service
+          - Remove chrony package (if configured)
+          - Delete configuration files (if configured)
+
+          Type 'yes' to confirm, anything else to abort
+      register: _confirm_removal
+      run_once: true
+      delegate_to: localhost
+      when:
+        - ntp_phase == 'remove'
+        - not (auto_approve | default(false) | bool)
+
+    - name: Abort if removal not confirmed
+      ansible.builtin.fail:
+        msg: "NTP removal aborted by user"
+      when:
+        - ntp_phase == 'remove'
+        - not (auto_approve | default(false) | bool)
+        - _confirm_removal.user_input | default('no') | lower != 'yes'
+      run_once: true
+      delegate_to: localhost
+
+    - name: Limit execution to max_nodes
+      ansible.builtin.set_fact:
+        _ntp_process_this_host: "{{ true if (max_nodes == 'all' or (ansible_play_hosts.index(inventory_hostname) < (max_nodes | int))) else false }}"
+
+    - name: Display host processing status
+      ansible.builtin.debug:
+        msg: |
+          Host: {{ inventory_hostname }}
+          Will be processed: {{ _ntp_process_this_host }}
+          Position in list: {{ ansible_play_hosts.index(inventory_hostname) + 1 }}/{{ ansible_play_hosts | length }}
+
+    - name: Skip hosts beyond limit
+      ansible.builtin.meta: end_host
+      when: not _ntp_process_this_host
+
+  roles:
+    - role: ntp_service
+      vars:
+        ntp_lifecycle_state: "{{ ntp_phase }}"
+
+  post_tasks:
+    - name: Collect results from all processed hosts
+      ansible.builtin.set_fact:
+        _ntp_global_results: "{{ ansible_play_hosts | map('extract', hostvars, 'ntp_validation_result') | list }}"
+      run_once: true
+      delegate_to: localhost
+      when: ntp_phase in ['deploy', 'validate']
+
+    - name: Generate execution summary
+      ansible.builtin.copy:
+        content: |
+          NTP Lifecycle Execution Summary
+          ================================================================
+          Execution Date: {{ ansible_date_time.iso8601 }}
+          Lifecycle Phase: {{ ntp_phase | upper }}
+
+          SCOPE
+          -----
+          Target Group: {{ target_hosts | default('ntp_clients') }}
+          Total Hosts in Group: {{ ansible_play_hosts | length }}
+          Node Limit: {{ max_nodes if max_nodes != 'all' else 'UNLIMITED' }}
+          Hosts Processed: {{ ansible_play_hosts | length if max_nodes == 'all' else ([max_nodes | int, ansible_play_hosts | length] | min) }}
+
+          PROCESSED HOSTS
+          ---------------
+          {% for host in ansible_play_hosts %}
+          {{ loop.index }}. {{ host }}
+          {% endfor %}
+
+          {% if ntp_phase in ['deploy', 'validate'] %}
+          VALIDATION RESULTS
+          ------------------
+          {% for host in ansible_play_hosts %}
+          {{ host }}:
+            Synchronized: {{ hostvars[host].ntp_validation_result.synchronized | default('N/A') }}
+            Stratum: {{ hostvars[host].ntp_validation_result.stratum | default('N/A') }}
+            Sources: {{ hostvars[host].ntp_validation_result.sources_count | default('N/A') }}
+            Offset: {{ hostvars[host].ntp_validation_result.time_offset_ms | default('N/A') }}ms
+          {% endfor %}
+          {% endif %}
+
+          EXECUTION STATUS
+          ----------------
+          Phase: {{ ntp_phase | upper }}
+          Status: COMPLETED
+          ================================================================
+        dest: /tmp/ntp-lifecycle-summary-{{ ansible_date_time.epoch }}.txt
+        mode: '0644'
+      delegate_to: localhost
+      run_once: true
+
+    - name: Display execution summary
+      ansible.builtin.debug:
+        msg: |
+          ===============================================
+          NTP LIFECYCLE EXECUTION COMPLETED
+          ===============================================
+          Phase: {{ ntp_phase | upper }}
+          Hosts Processed: {{ ansible_play_hosts | length if max_nodes == 'all' else ([max_nodes | int, ansible_play_hosts | length] | min) }}
+          Status: SUCCESS
+
+          Summary Report: /tmp/ntp-lifecycle-summary-{{ ansible_date_time.epoch }}.txt
+          ===============================================
+      run_once: true
+      delegate_to: localhost
+
+# Serial execution variant
+- name: NTP Service Lifecycle Management (Serial Mode)
+  hosts: "{{ target_hosts | default('ntp_clients') }}"
+  become: true
+  gather_facts: true
+  serial: 1
+
+  vars:
+    max_nodes: 2
+    ntp_phase: "{{ lifecycle_phase | default('deploy') }}"
+
+  tasks:
+    - name: Include NTP lifecycle when serial mode requested
+      ansible.builtin.include_role:
+        name: ntp_service
+      vars:
+        ntp_lifecycle_state: "{{ ntp_phase }}"
+      when:
+        - process_serially | default(false) | bool
+        - max_nodes == 'all' or (ansible_play_hosts.index(inventory_hostname) < (max_nodes | int))
+
+# vim: set ft=yaml.ansible ts=2 sw=2 et:

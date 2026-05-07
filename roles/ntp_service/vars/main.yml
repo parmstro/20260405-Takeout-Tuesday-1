@@ -1,0 +1,29 @@
+---
+# vars file for ntp_service
+# These variables should not be overridden
+
+# Internal state tracking
+_ntp_lifecycle_states:
+  - configure
+  - deploy
+  - validate
+  - remove
+
+# Supported OS families
+_ntp_supported_os_families:
+  - RedHat
+
+# Minimum supported versions
+_ntp_min_rhel_version: "8"
+
+# Chrony commands
+_ntp_chronyc_binary: /usr/bin/chronyc
+_ntp_chronyd_binary: /usr/sbin/chronyd
+
+# Configuration validation
+_ntp_config_test_command: "{{ _ntp_chronyd_binary }} -p -f {{ ntp_config_file }}"
+
+# Default backup timestamp format
+_ntp_backup_timestamp_format: "%Y%m%d-%H%M%S"
+
+# vim: set ft=yaml.ansible ts=2 sw=2 et:

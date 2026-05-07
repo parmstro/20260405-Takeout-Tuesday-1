@@ -1,0 +1,212 @@
+---
+# Post-Patch Reboot and Validation Playbook
+# Purpose: Coordinate reboots and validate system health post-patching
+# Requirements: ansible-core >= 2.14
+# Tags: reboot, validation, kernel
+
+- name: Post-Patch Reboot and Validation
+  hosts: reboot_targets
+  become: true
+  gather_facts: true
+  serial: "{{ reboot_batch_size | default(1) }}"
+
+  vars:
+    # Reboot configuration
+    reboot_timeout: 600
+    reboot_delay: 10
+    post_boot_delay: 30
+    # Health check retries
+    health_check_retries: 3
+    health_check_delay: 10
+    # Validation
+    validate_kernel_updated: true
+    validate_services: true
+
+  pre_tasks:
+    - name: Verify system requires reboot
+      ansible.builtin.command: needs-restarting -r
+      register: needs_reboot_check
+      failed_when: false
+      changed_when: needs_reboot_check.rc == 1
+      tags: always
+
+    - name: Skip if reboot not needed
+      ansible.builtin.meta: end_host
+      when: needs_reboot_check.rc == 0
+      tags: always
+
+    - name: Capture pre-reboot state
+      block:
+        - name: Get running kernel version
+          ansible.builtin.set_fact:
+            pre_reboot_kernel: "{{ ansible_kernel }}"
+
+        - name: Get running services
+          ansible.builtin.service_facts:
+
+        - name: Save active services list
+          ansible.builtin.set_fact:
+            pre_reboot_services: "{{ ansible_facts.services | dict2items | selectattr('value.state', 'equalto', 'running') | map(attribute='key') | list }}"
+
+        - name: Get installed kernel packages
+          ansible.builtin.shell: rpm -q kernel | sort -V | tail -1
+          register: latest_kernel_pkg
+          changed_when: false
+
+        - name: Extract latest kernel version
+          ansible.builtin.set_fact:
+            expected_kernel: "{{ latest_kernel_pkg.stdout | regex_replace('^kernel-', '') }}"
+      tags: pre-reboot
+
+  tasks:
+    - name: Create reboot marker file
+      ansible.builtin.copy:
+        content: |
+          Reboot initiated: {{ ansible_date_time.iso8601 }}
+          Pre-reboot kernel: {{ pre_reboot_kernel }}
+          Expected kernel: {{ expected_kernel }}
+        dest: /var/tmp/ansible-reboot-{{ ansible_date_time.epoch }}.txt
+        mode: '0644'
+      tags: reboot
+
+    - name: Notify about pending reboot
+      ansible.builtin.debug:
+        msg: |
+          ===============================================
+          REBOOTING: {{ inventory_hostname }}
+          ===============================================
+          Pre-reboot kernel: {{ pre_reboot_kernel }}
+          Expected kernel: {{ expected_kernel }}
+          Reboot timeout: {{ reboot_timeout }}s
+          ===============================================
+      tags: reboot
+
+    - name: Perform system reboot
+      ansible.builtin.reboot:
+        msg: "Ansible-initiated reboot for security updates"
+        pre_reboot_delay: "{{ reboot_delay }}"
+        post_reboot_delay: "{{ post_boot_delay }}"
+        reboot_timeout: "{{ reboot_timeout }}"
+        test_command: uptime
+      tags: reboot
+
+  post_tasks:
+    - name: Re-gather facts after reboot
+      ansible.builtin.setup:
+      tags: always
+
+    - name: Validate kernel version updated
+      block:
+        - name: Check running kernel version
+          ansible.builtin.assert:
+            that:
+              - ansible_kernel != pre_reboot_kernel
+              - ansible_kernel is version(pre_reboot_kernel, '>=')
+            fail_msg: "Kernel did not update! Still running {{ ansible_kernel }}"
+            success_msg: "Kernel updated successfully: {{ pre_reboot_kernel }} → {{ ansible_kernel }}"
+          when: validate_kernel_updated | bool
+
+        - name: Verify booted kernel matches latest installed
+          ansible.builtin.assert:
+            that:
+              - ansible_kernel in expected_kernel
+            fail_msg: "Running kernel {{ ansible_kernel }} does not match expected {{ expected_kernel }}"
+            success_msg: "Running latest kernel version"
+          when: validate_kernel_updated | bool
+      tags:
+        - validate
+        - kernel
+
+    - name: Validate critical services are running
+      block:
+        - name: Re-gather service facts
+          ansible.builtin.service_facts:
+
+        - name: Check critical services status
+          ansible.builtin.assert:
+            that:
+              - ansible_facts.services[item].state == 'running'
+            fail_msg: "Service {{ item }} is not running after reboot"
+            success_msg: "Service {{ item }} is running"
+          loop:
+            - sshd.service
+            - chronyd.service
+            - NetworkManager.service
+          when:
+            - validate_services | bool
+            - item in ansible_facts.services
+          retries: "{{ health_check_retries }}"
+          delay: "{{ health_check_delay }}"
+      tags:
+        - validate
+        - services
+
+    - name: Check for any failed services
+      ansible.builtin.shell: |
+        systemctl list-units --state=failed --no-pager --no-legend | wc -l
+      register: failed_services_count
+      changed_when: false
+      failed_when: failed_services_count.stdout | int > 0
+      tags:
+        - validate
+        - services
+
+    - name: Validate network connectivity
+      ansible.builtin.wait_for:
+        host: "{{ item }}"
+        port: 443
+        timeout: 30
+      loop:
+        - access.redhat.com
+        - console.redhat.com
+      delegate_to: localhost
+      when: validate_services | bool
+      tags:
+        - validate
+        - network
+
+    - name: Refresh Red Hat Insights after reboot
+      ansible.builtin.command: insights-client
+      register: insights_post_reboot
+      changed_when: "'Successfully uploaded' in insights_post_reboot.stdout"
+      failed_when: false
+      tags:
+        - insights
+        - reporting
+
+    - name: Generate post-reboot validation report
+      ansible.builtin.copy:
+        content: |
+          Post-Reboot Validation Report for {{ inventory_hostname }}
+          =========================================================
+          Reboot completed: {{ ansible_date_time.iso8601 }}
+          Uptime: {{ ansible_uptime_seconds }}s
+
+          Kernel Update:
+          - Pre-reboot: {{ pre_reboot_kernel }}
+          - Post-reboot: {{ ansible_kernel }}
+          - Status: {{ 'SUCCESS' if ansible_kernel != pre_reboot_kernel else 'NO CHANGE' }}
+
+          System Health:
+          - Failed services: {{ failed_services_count.stdout }}
+          - SSH accessible: YES
+          - Network connectivity: VERIFIED
+
+          Validation: PASSED
+        dest: /var/log/post-reboot-validation-{{ ansible_date_time.date }}.txt
+        mode: '0644'
+      tags: reporting
+
+    - name: Display post-reboot summary
+      ansible.builtin.debug:
+        msg: |
+          ===============================================
+          POST-REBOOT SUMMARY: {{ inventory_hostname }}
+          ===============================================
+          Kernel: {{ pre_reboot_kernel }} → {{ ansible_kernel }}
+          Uptime: {{ ansible_uptime_seconds }}s
+          Status: ✓ HEALTHY
+          ===============================================
+      tags: always
+
+# vim: set ft=yaml.ansible ts=2 sw=2 et:

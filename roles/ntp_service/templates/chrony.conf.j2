@@ -1,0 +1,74 @@
+# Chrony Configuration File
+# Managed by Ansible - DO NOT EDIT MANUALLY
+# Role: ntp_service
+# Generated: {{ ansible_date_time.iso8601 }}
+# Host: {{ inventory_hostname }}
+
+# ===== NTP Servers =====
+{% for server_config in ntp_servers %}
+server {{ server_config.server }} {{ server_config.options | default('iburst') }}
+{% endfor %}
+
+# ===== Access Control =====
+{% if ntp_deny_all | default(true) %}
+# Deny all by default
+deny all
+{% endif %}
+
+{% for network in ntp_allow_networks %}
+# Allow from {{ network }}
+allow {{ network }}
+{% endfor %}
+
+# ===== Drift and RTC =====
+# Record the rate at which the system clock gains/losses time
+driftfile {{ ntp_driftfile }}
+
+{% if ntp_rtcsync | default(true) %}
+# Enable kernel synchronization of the real-time clock (RTC)
+rtcsync
+{% endif %}
+
+# ===== Clock Adjustments =====
+# Step the system clock instead of slew if the adjustment is larger than threshold
+# Format: makestep <threshold> <limit>
+# threshold: step if offset > threshold seconds
+# limit: step only in first N clock updates (-1 = always step)
+makestep {{ ntp_makestep_threshold | default(1.0) }} {{ ntp_makestep_limit | default(3) }}
+
+# Maximum allowed offset before chronyd gives up and exits
+maxupdateskew {{ ntp_max_update_skew | default(100) }}
+
+# ===== Logging =====
+# Specify directory for log files
+logdir {{ ntp_logdir }}
+
+# Select which information is logged
+{% if ntp_log_measurements | default(false) %}
+log measurements
+{% endif %}
+{% if ntp_log_statistics | default(false) %}
+log statistics
+{% endif %}
+{% if ntp_log_tracking | default(false) %}
+log tracking
+{% endif %}
+
+# ===== Security =====
+# Disable command port (chronyc local access only via Unix socket)
+cmdport 0
+
+# Allow only local chronyc connections
+bindcmdaddress 127.0.0.1
+bindcmdaddress ::1
+
+# ===== Leap Second Handling =====
+# Get TAI-UTC offset and leap seconds from the system tz database
+leapsectz right/UTC
+
+# ===== Additional Configuration =====
+# Serve time even if not synchronized to a time source
+# (Useful for isolated networks - remove in production)
+# local stratum 10
+
+# End of Ansible-managed configuration

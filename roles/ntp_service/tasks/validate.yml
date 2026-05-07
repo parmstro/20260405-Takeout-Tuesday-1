@@ -1,0 +1,214 @@
+---
+# Validate phase for NTP service
+# Comprehensive validation of NTP synchronization and service health
+
+- name: Validate Phase - Check chronyd service status
+  ansible.builtin.systemd:
+    name: "{{ ntp_service_name }}"
+  register: _ntp_service_status
+  failed_when: false
+  tags: ntp-validate
+
+- name: Validate Phase - Assert service is running
+  ansible.builtin.assert:
+    that:
+      - _ntp_service_status.status.ActiveState == "active"
+      - _ntp_service_status.status.LoadState == "loaded"
+    fail_msg: |
+      Service {{ ntp_service_name }} is not running properly
+      State: {{ _ntp_service_status.status.ActiveState }}
+      Load: {{ _ntp_service_status.status.LoadState }}
+    success_msg: "Service {{ ntp_service_name }} is active and running"
+  tags: ntp-validate
+
+- name: Validate Phase - Check chronyc binary availability
+  ansible.builtin.stat:
+    path: "{{ _ntp_chronyc_binary }}"
+  register: _ntp_chronyc_stat
+  tags: ntp-validate
+
+- name: Validate Phase - Get chrony tracking information
+  ansible.builtin.command: chronyc tracking
+  register: _ntp_tracking
+  changed_when: false
+  failed_when: false
+  retries: "{{ ntp_validate_retry_count }}"
+  delay: "{{ ntp_validate_retry_delay }}"
+  until: _ntp_tracking.rc == 0
+  tags: ntp-validate
+
+- name: Validate Phase - Parse synchronization status
+  ansible.builtin.set_fact:
+    _ntp_sync_status: "{{ _ntp_tracking.stdout | regex_search('Leap status\\s+:\\s+(\\w+)', '\\1') | first | default('Unknown') }}"
+    _ntp_reference: "{{ _ntp_tracking.stdout | regex_search('Reference ID\\s+:\\s+([\\w\\.]+)', '\\1') | first | default('None') }}"
+    _ntp_stratum: "{{ _ntp_tracking.stdout | regex_search('Stratum\\s+:\\s+(\\d+)', '\\1') | first | default('16') }}"
+  when: _ntp_tracking.rc == 0
+  tags: ntp-validate
+
+- name: Validate Phase - Get chrony sources
+  ansible.builtin.command: chronyc sources
+  register: _ntp_sources
+  changed_when: false
+  failed_when: false
+  tags: ntp-validate
+
+- name: Validate Phase - Count available NTP sources
+  ansible.builtin.set_fact:
+    _ntp_sources_count: "{{ _ntp_sources.stdout_lines | select('match', '^[\\^\\*\\+\\-\\?x~]') | list | length }}"
+  when: _ntp_sources.rc == 0
+  tags: ntp-validate
+
+- name: Validate Phase - Assert minimum sources available
+  ansible.builtin.assert:
+    that:
+      - _ntp_sources_count | int >= ntp_validate_sources_min
+    fail_msg: |
+      Insufficient NTP sources available: {{ _ntp_sources_count }}
+      Minimum required: {{ ntp_validate_sources_min }}
+    success_msg: "NTP sources available: {{ _ntp_sources_count }}"
+  when: _ntp_sources.rc == 0
+  tags: ntp-validate
+
+- name: Validate Phase - Get sourcestats
+  ansible.builtin.command: chronyc sourcestats
+  register: _ntp_sourcestats
+  changed_when: false
+  failed_when: false
+  tags: ntp-validate
+
+- name: Validate Phase - Check system time offset
+  ansible.builtin.shell: |
+    chronyc tracking | grep "System time" | awk '{print $4}'
+  register: _ntp_time_offset
+  changed_when: false
+  failed_when: false
+  tags: ntp-validate
+
+- name: Validate Phase - Parse time offset
+  ansible.builtin.set_fact:
+    _ntp_offset_seconds: "{{ _ntp_time_offset.stdout | float | abs }}"
+    _ntp_offset_ms: "{{ (_ntp_time_offset.stdout | float | abs * 1000) | int }}"
+  when:
+    - _ntp_time_offset.rc == 0
+    - _ntp_time_offset.stdout | length > 0
+  tags: ntp-validate
+
+- name: Validate Phase - Check if synchronized
+  ansible.builtin.set_fact:
+    _ntp_is_synchronized: "{{ (_ntp_sync_status == 'Normal') and (_ntp_stratum | int < 16) }}"
+  when: _ntp_sync_status is defined
+  tags: ntp-validate
+
+- name: Validate Phase - Assert time synchronization within threshold
+  ansible.builtin.assert:
+    that:
+      - _ntp_offset_ms | int <= ntp_validate_sync_threshold
+    fail_msg: |
+      Time offset exceeds threshold
+      Current offset: {{ _ntp_offset_ms }}ms
+      Threshold: {{ ntp_validate_sync_threshold }}ms
+    success_msg: "Time offset within acceptable range: {{ _ntp_offset_ms }}ms"
+  when:
+    - _ntp_offset_ms is defined
+    - _ntp_is_synchronized | default(false) | bool
+  tags: ntp-validate
+
+- name: Validate Phase - Check configuration file syntax
+  ansible.builtin.command: "{{ _ntp_chronyd_binary }} -p -f {{ ntp_config_file }}"
+  register: _ntp_config_check
+  changed_when: false
+  failed_when: _ntp_config_check.rc != 0
+  tags: ntp-validate
+
+- name: Validate Phase - Compile validation results
+  ansible.builtin.set_fact:
+    ntp_validation_result:
+      status: "{{ 'success' if (_ntp_is_synchronized | default(false)) else 'warning' }}"
+      synchronized: "{{ _ntp_is_synchronized | default(false) }}"
+      leap_status: "{{ _ntp_sync_status | default('Unknown') }}"
+      reference_id: "{{ _ntp_reference | default('None') }}"
+      stratum: "{{ _ntp_stratum | default('16') | int }}"
+      sources_count: "{{ _ntp_sources_count | default(0) | int }}"
+      time_offset_ms: "{{ _ntp_offset_ms | default(-1) | int }}"
+      service_active: "{{ _ntp_service_status.status.ActiveState == 'active' }}"
+      config_valid: "{{ _ntp_config_check.rc == 0 }}"
+      validation_timestamp: "{{ ansible_date_time.iso8601 }}"
+  tags: ntp-validate
+
+- name: Validate Phase - Generate validation report
+  ansible.builtin.copy:
+    content: |
+      NTP Service Validation Report
+      ================================================================
+      Host: {{ inventory_hostname }}
+      Timestamp: {{ ansible_date_time.iso8601 }}
+
+      SERVICE STATUS
+      --------------
+      Service: {{ ntp_service_name }}
+      State: {{ _ntp_service_status.status.ActiveState }}
+      Enabled: {{ _ntp_service_status.status.UnitFileState }}
+      Uptime: {{ _ntp_service_status.status.ActiveEnterTimestamp | default('N/A') }}
+
+      SYNCHRONIZATION STATUS
+      ----------------------
+      Synchronized: {{ 'YES' if _ntp_is_synchronized | default(false) else 'NO' }}
+      Leap Status: {{ _ntp_sync_status | default('Unknown') }}
+      Reference ID: {{ _ntp_reference | default('None') }}
+      Stratum: {{ _ntp_stratum | default('16') }}
+      Time Offset: {{ _ntp_offset_ms | default('N/A') }}ms
+
+      NTP SOURCES
+      -----------
+      Available Sources: {{ _ntp_sources_count | default(0) }}
+      Minimum Required: {{ ntp_validate_sources_min }}
+
+      {{ _ntp_sources.stdout | default('No source data available') }}
+
+      CONFIGURATION
+      -------------
+      Config File: {{ ntp_config_file }}
+      Config Valid: {{ 'YES' if _ntp_config_check.rc == 0 else 'NO' }}
+
+      TRACKING DETAILS
+      ----------------
+      {{ _ntp_tracking.stdout | default('No tracking data available') }}
+
+      VALIDATION RESULT
+      -----------------
+      Overall Status: {{ ntp_validation_result.status | upper }}
+
+      ================================================================
+    dest: "{{ ntp_validate_report_path }}"
+    mode: '0644'
+    owner: root
+    group: root
+  tags: ntp-validate
+
+- name: Validate Phase - Display validation summary
+  ansible.builtin.debug:
+    msg: |
+      ===============================================
+      NTP Service Validation Summary
+      ===============================================
+      Status: {{ ntp_validation_result.status | upper }}
+      Synchronized: {{ 'YES' if ntp_validation_result.synchronized else 'NO' }}
+      Stratum: {{ ntp_validation_result.stratum }}
+      Sources: {{ ntp_validation_result.sources_count }}
+      Time Offset: {{ ntp_validation_result.time_offset_ms }}ms
+
+      Report: {{ ntp_validate_report_path }}
+      ===============================================
+  tags: ntp-validate
+
+- name: Validate Phase - Fail if not synchronized (optional)
+  ansible.builtin.fail:
+    msg: |
+      NTP service is NOT synchronized!
+      Please check validation report: {{ ntp_validate_report_path }}
+  when:
+    - not ntp_validation_result.synchronized
+    - ntp_lifecycle_state == 'validate'  # Only fail in explicit validate phase
+  tags: ntp-validate
+
+# vim: set ft=yaml.ansible ts=2 sw=2 et:

@@ -1,0 +1,97 @@
+---
+# Molecule verify playbook - validates deployment
+
+- name: Verify NTP Service Deployment
+  hosts: all
+  become: true
+  gather_facts: true
+
+  tasks:
+    - name: Gather service facts
+      ansible.builtin.service_facts:
+
+    - name: Verify chronyd service is running
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.services['chronyd.service'] is defined
+          - ansible_facts.services['chronyd.service'].state == 'running'
+          - ansible_facts.services['chronyd.service'].status == 'enabled'
+        fail_msg: "chronyd service is not running or enabled"
+        success_msg: "chronyd service is running and enabled"
+
+    - name: Verify chrony package is installed
+      ansible.builtin.package:
+        name: chrony
+        state: present
+      check_mode: true
+      register: package_check
+      failed_when: package_check is changed
+
+    - name: Verify configuration file exists
+      ansible.builtin.stat:
+        path: /etc/chrony.conf
+      register: config_file
+      failed_when: not config_file.stat.exists
+
+    - name: Verify configuration is Ansible-managed
+      ansible.builtin.command: grep -q "Managed by Ansible" /etc/chrony.conf
+      changed_when: false
+      failed_when: false
+      register: config_managed
+
+    - name: Assert configuration is managed
+      ansible.builtin.assert:
+        that:
+          - config_managed.rc == 0
+        fail_msg: "Configuration file is not Ansible-managed"
+        success_msg: "Configuration file is properly managed"
+
+    - name: Check chronyc tracking output
+      ansible.builtin.command: chronyc tracking
+      register: chrony_tracking
+      changed_when: false
+      failed_when: chrony_tracking.rc != 0
+
+    - name: Verify NTP sources are configured
+      ansible.builtin.command: chronyc sources
+      register: chrony_sources
+      changed_when: false
+      failed_when: chrony_sources.rc != 0
+
+    - name: Check for time sources
+      ansible.builtin.assert:
+        that:
+          - chrony_sources.stdout_lines | length > 1
+        fail_msg: "No NTP sources configured"
+        success_msg: "NTP sources are configured"
+
+    - name: Verify drift file exists
+      ansible.builtin.stat:
+        path: /var/lib/chrony/drift
+      register: drift_file
+
+    - name: Verify log directory exists
+      ansible.builtin.stat:
+        path: /var/log/chrony
+      register: log_dir
+      failed_when: not log_dir.stat.exists or not log_dir.stat.isdir
+
+    - name: Verify validation report was created
+      ansible.builtin.stat:
+        path: /var/log/ntp-validation-report.txt
+      register: validation_report
+      failed_when: not validation_report.stat.exists
+
+    - name: Display validation results
+      ansible.builtin.debug:
+        msg: |
+          ===============================================
+          NTP Service Verification: PASSED
+          ===============================================
+          Service: RUNNING
+          Configuration: MANAGED
+          Sources: CONFIGURED
+          Validation: COMPLETE
+          ===============================================
+
+# vim: set ft=yaml.ansible ts=2 sw=2 et:

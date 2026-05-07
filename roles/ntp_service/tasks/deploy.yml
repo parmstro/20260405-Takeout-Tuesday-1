@@ -1,0 +1,115 @@
+---
+# Deploy phase for NTP service
+# Installs packages, applies configuration, manages service and firewall
+
+- name: Deploy Phase - Install chrony package
+  ansible.builtin.dnf:
+    name: "{{ ntp_package_name }}"
+    state: present
+    update_cache: true
+  register: _ntp_package_installed
+  tags: ntp-deploy
+
+- name: Deploy Phase - Ensure chrony user exists
+  ansible.builtin.user:
+    name: chrony
+    system: true
+    shell: /sbin/nologin
+    home: /var/lib/chrony
+    create_home: true
+    comment: "chrony system user"
+  tags: ntp-deploy
+
+- name: Deploy Phase - Set ownership on chrony directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: chrony
+    group: chrony
+    mode: '0755'
+  loop:
+    - "{{ ntp_logdir }}"
+    - "{{ ntp_driftfile | dirname }}"
+  tags: ntp-deploy
+
+- name: Deploy Phase - Manage chronyd service state
+  ansible.builtin.systemd:
+    name: "{{ ntp_service_name }}"
+    state: "{{ ntp_service_state }}"
+    enabled: "{{ ntp_service_enabled }}"
+    daemon_reload: true
+  register: _ntp_service_managed
+  tags: ntp-deploy
+
+- name: Deploy Phase - Configure firewall for NTP
+  block:
+    - name: Check if firewalld is installed and running
+      ansible.builtin.systemd:
+        name: firewalld
+      register: _ntp_firewalld_status
+      failed_when: false
+
+    - name: Enable NTP service in firewalld
+      ansible.posix.firewalld:
+        service: "{{ ntp_firewall_service }}"
+        zone: "{{ ntp_firewall_zone }}"
+        permanent: true
+        immediate: true
+        state: enabled
+      when:
+        - _ntp_firewalld_status.status.ActiveState == "active"
+        - ntp_manage_firewall | bool
+      notify: reload firewall
+      tags: ntp-firewall
+
+    - name: Display firewall status
+      ansible.builtin.debug:
+        msg: |
+          Firewall configured: {{ 'Yes' if (ntp_manage_firewall and _ntp_firewalld_status.status.ActiveState == 'active') else 'No (firewalld not active)' }}
+          Zone: {{ ntp_firewall_zone }}
+          Service: {{ ntp_firewall_service }}
+      tags: ntp-firewall
+  when: ntp_manage_firewall | bool
+  tags: ntp-deploy
+
+- name: Deploy Phase - Wait for chronyd to be fully started
+  ansible.builtin.wait_for:
+    timeout: 10
+  when: _ntp_service_managed is changed
+  tags: ntp-deploy
+
+- name: Deploy Phase - Force chrony to sync immediately
+  ansible.builtin.command: chronyc makestep
+  register: _ntp_force_sync
+  changed_when: "'200 OK' in _ntp_force_sync.stdout"
+  failed_when: false
+  when: ntp_service_state == 'started'
+  tags: ntp-deploy
+
+- name: Deploy Phase - Display deployment status
+  ansible.builtin.debug:
+    msg: |
+      ===============================================
+      NTP Service Deployment Status
+      ===============================================
+      Package: {{ 'Installed' if _ntp_package_installed is changed else 'Already present' }}
+      Service: {{ ntp_service_name }}
+      State: {{ ntp_service_state }}
+      Enabled: {{ ntp_service_enabled }}
+      Firewall: {{ 'Configured' if ntp_manage_firewall else 'Not managed' }}
+      ===============================================
+  tags: ntp-deploy
+
+- name: Deploy Phase - Set deployment fact
+  ansible.builtin.set_fact:
+    ntp_deploy_status:
+      phase: deploy
+      status: completed
+      package_installed: "{{ _ntp_package_installed is changed }}"
+      service_state: "{{ ntp_service_state }}"
+      service_enabled: "{{ ntp_service_enabled }}"
+      firewall_configured: "{{ ntp_manage_firewall }}"
+      timestamp: "{{ ansible_date_time.iso8601 }}"
+  tags: ntp-deploy
+
+# vim: set ft=yaml.ansible ts=2 sw=2 et:
